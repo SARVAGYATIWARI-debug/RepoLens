@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Environment & secrets
+.env
+backend/.env
+
+# Local caches & embedded vector storage
+.repolens_cache/
+backend/.repolens_cache/
+qdrant_data/
+backend/qdrant_data/
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+
+# Extra safety
+.env.*
+!.env.example
+!backend/.env.example
+!frontend/.env.example
+
+# OS / Editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
