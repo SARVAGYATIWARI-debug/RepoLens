@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Sequence
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
@@ -34,11 +34,57 @@ SIMPLE_OVERVIEW_PATTERNS = (
 COMPLEX_OVERRIDE_PATTERNS = (
     re.compile(r"\b(diagram|mermaid|flow|middleware|database|auth|jwt|login|affect|impact|depend|where is|how does)\b", re.I),
 )
+PURE_GREETING_PATTERN = re.compile(
+    r"^\s*(?:hi+|hello+|hey+|helo|namaste|good\s+(?:morning|afternoon|evening)"
+    r"|kaise\s+ho(?:\s+(?:aap|bhai|bro|yaar|ji))?"
+    r"|aap\s+kaise\s+(?:ho|hain)"
+    r"|kya\s+haal(?:\s+(?:hai|chal))?"
+    r"|how\s+are\s+you(?:\s+doing)?)\s*[!?.]*\s*$",
+    re.I,
+)
 
 
-def classify_question_route(question: str) -> Literal["fast_overview", "complex"]:
-    """Route simple repo overview/structure questions to fast path, others to ReAct loop."""
+def _has_conversation_history(messages: Optional[Sequence[BaseMessage]]) -> bool:
+    if not messages:
+        return False
+    human_count = 0
+    for msg in messages:
+        if isinstance(msg, AIMessage):
+            return True
+        if isinstance(msg, HumanMessage):
+            human_count += 1
+            if human_count > 1:
+                return True
+    return False
+
+
+def is_casual_greeting(
+    question: str,
+    messages: Optional[Sequence[BaseMessage]] = None,
+) -> bool:
+    """Return True only for standalone casual greetings without follow-up conversation context.
+
+    Words like 'kaise' or 'kya' in isolation or inside Hinglish sentences
+    (e.g., 'Esa kaise ho sakta hai') are never treated as casual greetings.
+    """
+    if _has_conversation_history(messages):
+        return False
     text = (question or "").strip()
+    if not text:
+        return False
+    return bool(PURE_GREETING_PATTERN.match(text))
+
+
+def classify_question_route(
+    question: str,
+    messages: Optional[Sequence[BaseMessage]] = None,
+) -> Literal["fast_overview", "complex"]:
+    """Route standalone repo overview/structure questions to fast path; follow-ups and ambiguous queries to ReAct."""
+    if _has_conversation_history(messages):
+        return "complex"
+    text = (question or "").strip()
+    if is_casual_greeting(text, messages=messages):
+        return "complex"
     if any(pat.search(text) for pat in COMPLEX_OVERRIDE_PATTERNS):
         return "complex"
     if any(pat.search(text) for pat in SIMPLE_OVERVIEW_PATTERNS):
@@ -183,15 +229,17 @@ def build_repolens_graph(
     memory = checkpointer if checkpointer is not None else MemorySaver()
 
     async def router_node(state: AgentState) -> Dict[str, Any]:
-        question = _latest_human_text(state["messages"])
-        route = classify_question_route(question)
+        msgs = state.get("messages") or []
+        question = _latest_human_text(msgs)
+        route = classify_question_route(question, messages=msgs)
         trace = list(state.get("trace_steps") or [])
         trace.append({"step": "router", "detail": f"Selected route: {route}"})
         return {"iterations": 0, "trace_steps": trace}
 
     def route_selector(state: AgentState) -> Literal["fast_overview", "agent"]:
-        question = _latest_human_text(state["messages"])
-        return "fast_overview" if classify_question_route(question) == "fast_overview" else "agent"
+        msgs = state.get("messages") or []
+        question = _latest_human_text(msgs)
+        return "fast_overview" if classify_question_route(question, messages=msgs) == "fast_overview" else "agent"
 
     async def fast_overview_node(state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
         tree_text = format_file_tree(ctx.valid_files, max_depth=3)

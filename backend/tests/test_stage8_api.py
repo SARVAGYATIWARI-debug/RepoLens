@@ -292,3 +292,92 @@ def test_chat_sse_stream_citation_verification_and_qa_cache(tmp_path: Path) -> N
         assert events2[0][1]["step"] == "qa_cache"
         assert events2[-1][1]["cached"] is True
         assert len(events2[2][1]["citations"]) == 1
+
+
+def test_chat_hinglish_followup_preserves_qa_cached_mermaid_context(tmp_path: Path) -> None:
+    """Turn 1 QA cache hit (Mermaid diagram) must hydrate into Turn 2 Hinglish follow-up."""
+    from backend.core.redis_client import qa_cache_key
+
+    fake_redis = FakeRedis()
+    fake_qdrant = AsyncMock()
+    cache_dir = tmp_path / "cache"
+    cfg = Settings(_env_file=None, local_repo_cache_dir=str(cache_dir))
+    _seed_local_repo(cache_dir)
+
+    fake_redis.kv["repo:octocat/demo:sha:abc12345"] = json.dumps(
+        {
+            "qdrant_collection_name": "repolens_chunks",
+            "file_tree": ["README.md", "src/app.py"],
+            "total_chunks": 2,
+            "redacted_secrets_count": 0,
+            "ingested_at": "2026-12-24T00:00:00Z",
+        }
+    )
+    cached_diagram_answer = "```mermaid\ngraph TD\n  App-->Run\n```\nEntry in [[src/app.py:1-2]]."
+    fake_redis.kv[qa_cache_key("octocat/demo", "abc12345", "Generate architecture diagram")] = json.dumps(
+        {
+            "answer": cached_diagram_answer,
+            "citations": [{"raw_tag": "[[src/app.py:1-2]]", "file_path": "src/app.py", "start_line": 1, "end_line": 2}],
+            "trace_steps": [],
+        }
+    )
+
+    mock_llm = ScriptedMockChatModel(
+        seen_messages=[],
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "tc_read",
+                        "name": "read_file_lines",
+                        "args": {"file_path": "src/app.py", "start_line": 1, "end_line": 2},
+                    }
+                ],
+            ),
+            AIMessage(content="`run()` returns `'ok'` directly in [[src/app.py:1-2]]."),
+        ],
+    )
+
+    client = TestClient(app)
+    with (
+        patch("backend.main.get_settings", return_value=cfg),
+        patch("backend.main.create_redis_client", return_value=fake_redis),
+        patch("backend.main.create_qdrant_client", return_value=fake_qdrant),
+        patch("backend.agent.graph.create_chat_model", return_value=mock_llm),
+    ):
+        # Turn 1: hits QA cache
+        resp1 = client.post(
+            "/chat",
+            json={
+                "repo_key": "octocat/demo",
+                "commit_sha": "abc12345",
+                "query": "Generate architecture diagram",
+                "thread_id": "thread-hinglish-e2e",
+            },
+        )
+        assert resp1.status_code == 200
+        events1 = _parse_sse_stream(resp1.text)
+        assert events1[-1][1]["cached"] is True
+
+        # Turn 2: Hinglish follow-up on same thread_id must receive Turn 1 Mermaid context and invoke tools
+        resp2 = client.post(
+            "/chat",
+            json={
+                "repo_key": "octocat/demo",
+                "commit_sha": "abc12345",
+                "query": "Esa kaise ho sakta hai",
+                "thread_id": "thread-hinglish-e2e",
+            },
+        )
+        assert resp2.status_code == 200
+        events2 = _parse_sse_stream(resp2.text)
+        assert any(name == "trace" and data.get("step") == "tool:read_file_lines" for name, data in events2)
+        assert events2[-1][1]["cached"] is False
+        cit_ev = next(data for name, data in events2 if name == "citations")
+        assert len(cit_ev["citations"]) == 1
+        assert cit_ev["citations"][0]["file_path"] == "src/app.py"
+
+        seen_prompt = "\n".join(str(m.content) for m in mock_llm.seen_messages[0])
+        assert "graph TD" in seen_prompt
+        assert "Esa kaise ho sakta hai" in seen_prompt

@@ -13,7 +13,12 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from qdrant_client import models
 
-from backend.agent.graph import build_repolens_graph, classify_question_route, is_transient_llm_error
+from backend.agent.graph import (
+    build_repolens_graph,
+    classify_question_route,
+    is_casual_greeting,
+    is_transient_llm_error,
+)
 from backend.agent.prompts import SYSTEM_PROMPT
 from backend.agent.state import AgentState
 from backend.agent.tools import RepoToolContext, build_repo_tools
@@ -414,3 +419,72 @@ async def test_llm_retry_exhausts_after_max_retries(tmp_path: Path) -> None:
 
     assert llm.call_count == 4
     assert sleeps == [2.0, 4.0, 8.0]
+
+
+def test_hinglish_greeting_vs_followup_classification() -> None:
+    assert is_casual_greeting("hi")
+    assert is_casual_greeting("Hello!")
+    assert is_casual_greeting("kaise ho")
+    assert is_casual_greeting("kya haal hai?")
+
+    # Never treat 'kaise' or 'kya' in isolation or Hinglish follow-ups as casual greetings
+    assert not is_casual_greeting("kaise")
+    assert not is_casual_greeting("kya")
+    assert not is_casual_greeting("Esa kaise ho sakta hai")
+    assert not is_casual_greeting("ye kyun hua")
+    assert not is_casual_greeting("how does that work")
+
+    prior_turn = [
+        HumanMessage(content="Generate architecture diagram"),
+        AIMessage(content="```mermaid\ngraph TD\nA-->B\n```\nVerified in [[src/main.py:1-4]]."),
+    ]
+    assert not is_casual_greeting("kaise ho", messages=prior_turn)
+    assert classify_question_route("Esa kaise ho sakta hai") == "complex"
+    assert classify_question_route("Esa kaise ho sakta hai", messages=prior_turn) == "complex"
+    assert classify_question_route("Give me an overview of this", messages=prior_turn) == "complex"
+    assert "Esa kaise ho sakta hai" in SYSTEM_PROMPT
+
+
+async def test_hinglish_followup_routes_to_agent_with_history(tmp_path: Path) -> None:
+    ctx = _build_sample_repo(tmp_path)
+    llm = ScriptedMockChatModel(
+        seen_messages=[],
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_followup",
+                        "name": "read_file_lines",
+                        "args": {"file_path": "src/main.py", "start_line": 1, "end_line": 4},
+                    }
+                ],
+            ),
+            AIMessage(content="handle() directly calls verify_token() in [[src/main.py:3-4]]."),
+        ],
+    )
+    graph = build_repolens_graph(ctx, llm=llm)
+    prior_diagram = "```mermaid\ngraph LR\nMain-->JWT\n```\nSee [[src/main.py:1-4]]."
+
+    res = await graph.ainvoke(
+        {
+            "messages": [
+                HumanMessage(content="Generate architecture diagram"),
+                AIMessage(content=prior_diagram),
+                HumanMessage(content="Esa kaise ho sakta hai"),
+            ],
+            "repo_key": ctx.repo_key,
+            "commit_sha": ctx.commit_sha,
+            "iterations": 0,
+            "citations": [],
+            "trace_steps": [],
+        },
+        config={"configurable": {"thread_id": "t-hinglish-followup"}},
+    )
+
+    assert any(s["step"] == "router" and "complex" in s["detail"] for s in res["trace_steps"])
+    assert any(s["step"] == "tool:read_file_lines" for s in res["trace_steps"])
+    assert "[[src/main.py:3-4]]" in res["messages"][-1].content
+    first_prompt_text = "\n".join(str(m.content) for m in llm.seen_messages[0])
+    assert "graph LR" in first_prompt_text
+    assert "Esa kaise ho sakta hai" in first_prompt_text

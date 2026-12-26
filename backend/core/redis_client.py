@@ -92,3 +92,67 @@ async def set_cached_qa_response(
         ex=ttl,
     )
     return payload
+
+
+def thread_history_key(repo_key: str, commit_sha: str, thread_id: str) -> str:
+    """Build Redis conversation history key scoped to repository commit and thread."""
+    return f"chat_thread:{repo_key}:{commit_sha}:{thread_id}"
+
+
+async def get_thread_history(
+    redis_client: aioredis.Redis,
+    repo_key: str,
+    commit_sha: str,
+    thread_id: str,
+) -> List[Dict[str, str]]:
+    """Fetch recent conversation messages ([{role, content}, ...]) for a chat thread."""
+    if not thread_id:
+        return []
+    raw = await redis_client.get(thread_history_key(repo_key, commit_sha, thread_id))
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, list):
+            return []
+        cleaned: List[Dict[str, str]] = []
+        for item in parsed:
+            if (
+                isinstance(item, dict)
+                and item.get("role") in {"user", "assistant"}
+                and isinstance(item.get("content"), str)
+                and item["content"].strip()
+            ):
+                cleaned.append({"role": item["role"], "content": item["content"]})
+        return cleaned
+    except ValueError:
+        return []
+
+
+async def append_thread_turn(
+    redis_client: aioredis.Redis,
+    repo_key: str,
+    commit_sha: str,
+    thread_id: str,
+    user_query: str,
+    assistant_answer: str,
+    *,
+    max_messages: int = 12,
+    ttl_seconds: Optional[int] = None,
+) -> List[Dict[str, str]]:
+    """Append a user + assistant turn to Redis thread history, keeping the most recent messages."""
+    if not thread_id:
+        return []
+    ttl = ttl_seconds if ttl_seconds is not None else get_settings().qa_cache_ttl_seconds
+    history = await get_thread_history(redis_client, repo_key, commit_sha, thread_id)
+    if user_query.strip():
+        history.append({"role": "user", "content": user_query.strip()})
+    if assistant_answer.strip():
+        history.append({"role": "assistant", "content": assistant_answer.strip()})
+    trimmed = history[-max_messages:]
+    await redis_client.set(
+        thread_history_key(repo_key, commit_sha, thread_id),
+        json.dumps(trimmed),
+        ex=ttl,
+    )
+    return trimmed

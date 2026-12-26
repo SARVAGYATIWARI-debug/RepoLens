@@ -30,9 +30,12 @@ from backend.core.qdrant_client import (
     create_qdrant_client,
 )
 from backend.core.redis_client import (
+    append_thread_turn,
     check_redis_health,
     create_redis_client,
     get_cached_qa_response,
+    get_thread_history,
+    normalize_qa_query,
     set_cached_qa_response,
 )
 from backend.core.storage import PathTraversalError, RepoLRUCache, safe_resolve_path
@@ -162,11 +165,17 @@ class FileContentResponse(BaseModel):
     language: str
 
 
+class ChatHistoryItem(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(..., min_length=1)
+
+
 class ChatRequest(BaseModel):
     repo_key: str = Field(..., min_length=3)
     commit_sha: str = Field(..., min_length=4)
     query: str = Field(..., min_length=1)
     thread_id: Optional[str] = None
+    history: Optional[List[ChatHistoryItem]] = None
 
 
 # ---------------------------------------------------------------------------
@@ -622,17 +631,48 @@ async def chat_with_repository(payload: ChatRequest, request: Request) -> Stream
 
     async def event_stream() -> AsyncGenerator[str, None]:
         qdrant_client = create_qdrant_client(cfg)
+        repo_key = f"{owner}/{repo}"
         try:
-            # 1. Redis QA Cache check
-            cached_qa = await get_cached_qa_response(
-                redis_client,
-                f"{owner}/{repo}",
-                payload.commit_sha,
-                query,
+            redis_history = await get_thread_history(redis_client, repo_key, payload.commit_sha, thread_id)
+            payload_history = [
+                {"role": item.role, "content": item.content.strip()}
+                for item in (payload.history or [])
+                if item.content and item.content.strip()
+            ]
+            prior_history = redis_history if redis_history else payload_history
+            prev_human = next(
+                (item["content"] for item in reversed(prior_history) if item["role"] == "user"),
+                None,
+            )
+            is_identical_repeat = (
+                prev_human is not None and normalize_qa_query(query) == normalize_qa_query(prev_human)
+            )
+            allow_global_qa_cache = (not prior_history) or is_identical_repeat
+
+            # 1. Redis QA Cache check (standalone turns or identical repeats only; never hijack follow-ups)
+            cached_qa = (
+                await get_cached_qa_response(
+                    redis_client,
+                    repo_key,
+                    payload.commit_sha,
+                    query,
+                )
+                if allow_global_qa_cache
+                else None
             )
             if cached_qa is not None:
                 yield format_sse("trace", {"step": "qa_cache", "detail": "QA cache hit"})
                 answer_text = str(cached_qa.get("answer") or "")
+                if answer_text and not is_identical_repeat:
+                    await append_thread_turn(
+                        redis_client,
+                        repo_key,
+                        payload.commit_sha,
+                        thread_id,
+                        query,
+                        answer_text,
+                        ttl_seconds=cfg.qa_cache_ttl_seconds,
+                    )
                 if answer_text:
                     yield format_sse("token", {"content": answer_text})
                 yield format_sse(
@@ -649,7 +689,7 @@ async def chat_with_repository(payload: ChatRequest, request: Request) -> Stream
             # 2. Ensure local repository directory is available
             repo_dir = await _ensure_local_repo_dir(owner, repo, payload.commit_sha, cfg)
             ctx = RepoToolContext(
-                repo_key=f"{owner}/{repo}",
+                repo_key=repo_key,
                 commit_sha=payload.commit_sha,
                 repo_dir=repo_dir,
                 valid_files=valid_files,
@@ -659,9 +699,32 @@ async def chat_with_repository(payload: ChatRequest, request: Request) -> Stream
             )
             graph = build_repolens_graph(ctx, checkpointer=app.state.checkpointer)
             run_config = {"configurable": {"thread_id": thread_id}}
+
+            existing_state = await graph.aget_state(run_config)
+            existing_msgs = (
+                list((existing_state.values or {}).get("messages") or [])
+                if existing_state and existing_state.values
+                else []
+            )
+            existing_turn_msgs = sum(
+                1
+                for msg in existing_msgs
+                if isinstance(msg, HumanMessage)
+                or (isinstance(msg, AIMessage) and not getattr(msg, "tool_calls", None))
+            )
+            missing_history = (
+                prior_history[existing_turn_msgs:] if len(prior_history) > existing_turn_msgs else []
+            )
+            hydrated_messages = [
+                HumanMessage(content=item["content"])
+                if item["role"] == "user"
+                else AIMessage(content=item["content"])
+                for item in missing_history
+            ]
+
             inputs = {
-                "messages": [HumanMessage(content=query)],
-                "repo_key": f"{owner}/{repo}",
+                "messages": [*hydrated_messages, HumanMessage(content=query)],
+                "repo_key": repo_key,
                 "commit_sha": payload.commit_sha,
                 "iterations": 0,
                 "citations": [],
@@ -751,16 +814,26 @@ async def chat_with_repository(payload: ChatRequest, request: Request) -> Stream
             )
 
             if verification.cleaned_text:
-                await set_cached_qa_response(
-                    redis_client=redis_client,
-                    repo_key=f"{owner}/{repo}",
-                    commit_sha=payload.commit_sha,
-                    query=query,
-                    answer=verification.cleaned_text,
-                    citations=verified_dicts,
-                    trace_steps=collected_trace,
+                await append_thread_turn(
+                    redis_client,
+                    repo_key,
+                    payload.commit_sha,
+                    thread_id,
+                    query,
+                    verification.cleaned_text,
                     ttl_seconds=cfg.qa_cache_ttl_seconds,
                 )
+                if not prior_history:
+                    await set_cached_qa_response(
+                        redis_client=redis_client,
+                        repo_key=repo_key,
+                        commit_sha=payload.commit_sha,
+                        query=query,
+                        answer=verification.cleaned_text,
+                        citations=verified_dicts,
+                        trace_steps=collected_trace,
+                        ttl_seconds=cfg.qa_cache_ttl_seconds,
+                    )
 
             yield format_sse("done", {"cached": False, "thread_id": thread_id})
         except Exception as exc:
