@@ -15,7 +15,7 @@ from backend.config import Settings
 from backend.core.storage import PathTraversalError, safe_resolve_path
 from backend.ingestion.phase1_ingest import RepoIngestionError, RepoMetadata, normalize_github_url
 from backend.ingestion.phase2_index import IndexingStats
-from backend.main import app
+from backend.main import _build_cors_origins, app
 from backend.tests.test_stage6_agent import ScriptedMockChatModel
 from backend.tests.test_stage8_api import FakeRedis, _parse_sse_stream
 
@@ -232,3 +232,40 @@ def test_security_cors_defaults_not_wildcard() -> None:
     cfg = Settings(_env_file=None)
     assert "*" not in cfg.cors_origins_list
     assert "http://localhost:5173" in cfg.cors_origins_list
+
+
+def test_cors_allows_vercel_preview_regex_and_strips_trailing_slashes() -> None:
+    merged = _build_cors_origins(
+        ["https://repolens-frontend-alpha.vercel.app/", "https://custom.example.com/"]
+    )
+    assert merged == [
+        "https://repolens-frontend-alpha.vercel.app",
+        "http://localhost:5173",
+        "https://custom.example.com",
+    ]
+
+    client = TestClient(app)
+    for allowed_origin in (
+        "https://repolens-frontend-alpha.vercel.app",
+        "https://repolens-frontend-git-preview-123.vercel.app",
+        "http://localhost:5173",
+    ):
+        resp = client.options(
+            "/health",
+            headers={
+                "Origin": allowed_origin,
+                "Access-Control-Request-Method": "POST",
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.headers.get("access-control-allow-origin") == allowed_origin
+        assert resp.headers.get("access-control-allow-credentials") == "true"
+
+    blocked = client.options(
+        "/health",
+        headers={
+            "Origin": "https://evil.example.com",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+    assert "access-control-allow-origin" not in blocked.headers

@@ -88,6 +88,24 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
 
 settings = get_settings()
 
+DEFAULT_CORS_ORIGINS = (
+    "https://repolens-frontend-alpha.vercel.app",
+    "http://localhost:5173",
+)
+
+
+def _build_cors_origins(configured_origins: List[str]) -> List[str]:
+    """Merge CORS_ORIGINS (stripped of trailing slashes) with required Vercel/local origins."""
+    merged: List[str] = []
+    seen = set()
+    for raw in [*DEFAULT_CORS_ORIGINS, *configured_origins]:
+        cleaned = (raw or "").strip().rstrip("/")
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            merged.append(cleaned)
+    return merged
+
+
 app = FastAPI(
     title="RepoLens API",
     description="Agentic codebase intelligence platform with AST-aware hybrid RAG and verified citations.",
@@ -98,7 +116,8 @@ app.state.checkpointer = MemorySaver()
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.cors_origins_list,
+    allow_origins=_build_cors_origins(settings.cors_origins_list),
+    allow_origin_regex=r"https://repolens-frontend.*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
